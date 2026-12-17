@@ -27,7 +27,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+DATA_DIR = Path("/tmp/skypulse_data") if IS_VERCEL else (BASE_DIR / "data")
 DB_PATH = DATA_DIR / "skypulse.db"
 
 HOST = "127.0.0.1"
@@ -603,6 +604,108 @@ def background_scheduler() -> None:
         sync_all_default_stations(job_type="scheduled_sync")
 
 
+def dispatch_api_get(path: str, qs: dict[str, list[str]]) -> tuple[int, dict | list] | None:
+    if path == "/api/health":
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                counts = conn.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM stations) AS stations_count,
+                        (SELECT COUNT(*) FROM weather_snapshots) AS snapshots_count,
+                        (SELECT COUNT(*) FROM ingestion_logs) AS logs_count,
+                        (SELECT MAX(fetched_at) FROM weather_snapshots) AS last_sync_at
+                    """
+                ).fetchone()
+            finally:
+                conn.close()
+        db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+        return (
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "backend": "Vercel Python + SQLite" if IS_VERCEL else "Python + SQLite (SkyPulse ETL)",
+                "dbPath": str(DB_PATH) if IS_VERCEL else "data/skypulse.db",
+                "dbSizeBytes": db_size,
+                "stationsCount": counts["stations_count"],
+                "snapshotsCount": counts["snapshots_count"],
+                "logsCount": counts["logs_count"],
+                "lastSyncAt": counts["last_sync_at"],
+            },
+        )
+
+    if path == "/api/stations":
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT s.*,
+                           ws.temp_c, ws.weather_code, ws.kma_wf_kor, ws.pm25, ws.fetched_at
+                    FROM stations s
+                    LEFT JOIN weather_snapshots ws
+                      ON ws.id = (
+                          SELECT id FROM weather_snapshots
+                          WHERE station_id = s.id
+                          ORDER BY id DESC LIMIT 1
+                      )
+                    ORDER BY s.is_default DESC, s.id ASC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+        return HTTPStatus.OK, {"stations": [dict(r) for r in rows]}
+
+    if path == "/api/weather":
+        try:
+            lat = float(qs.get("lat", [""])[0])
+            lon = float(qs.get("lon", [""])[0])
+        except ValueError:
+            return HTTPStatus.BAD_REQUEST, {"error": "lat, lon 파라미터가 필요합니다."}
+        name = (qs.get("name", [""])[0] or "").strip() or None
+        force = qs.get("force", ["0"])[0] == "1"
+        try:
+            result = get_weather_for_coords(lat, lon, name=name, force=force)
+            return HTTPStatus.OK, result
+        except Exception as exc:
+            return HTTPStatus.BAD_GATEWAY, {"error": f"날씨 데이터 수집 실패: {exc}"}
+
+    if path == "/api/logs":
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                logs = conn.execute(
+                    "SELECT * FROM ingestion_logs ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            finally:
+                conn.close()
+        return HTTPStatus.OK, {"logs": [dict(r) for r in logs]}
+
+    if path == "/api/search":
+        query = (qs.get("q", [""])[0] or "").strip()
+        if not query:
+            return HTTPStatus.OK, {"results": []}
+        try:
+            url = (
+                "https://geocoding-api.open-meteo.com/v1/search"
+                f"?name={urllib.parse.quote(query)}&count=6&language=ko&format=json"
+            )
+            data = http_get_json(url, timeout=8)
+            return HTTPStatus.OK, {"results": data.get("results", [])}
+        except Exception as exc:
+            return HTTPStatus.BAD_GATEWAY, {"error": str(exc)}
+
+    return None
+
+
+def dispatch_api_post(path: str) -> tuple[int, dict]:
+    if path == "/api/sync":
+        summary = sync_all_default_stations(job_type="manual_sync")
+        return HTTPStatus.OK, summary
+    return HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"}
+
+
 class SkyPulseHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(BASE_DIR), **kwargs)
@@ -625,111 +728,14 @@ class SkyPulseHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/api/health":
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    counts = conn.execute(
-                        """
-                        SELECT
-                            (SELECT COUNT(*) FROM stations) AS stations_count,
-                            (SELECT COUNT(*) FROM weather_snapshots) AS snapshots_count,
-                            (SELECT COUNT(*) FROM ingestion_logs) AS logs_count,
-                            (SELECT MAX(fetched_at) FROM weather_snapshots) AS last_sync_at
-                        """
-                    ).fetchone()
-                finally:
-                    conn.close()
-            db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
-            self.send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "backend": "Python + SQLite (SkyPulse ETL)",
-                    "dbPath": "data/skypulse.db",
-                    "dbSizeBytes": db_size,
-                    "stationsCount": counts["stations_count"],
-                    "snapshotsCount": counts["snapshots_count"],
-                    "logsCount": counts["logs_count"],
-                    "lastSyncAt": counts["last_sync_at"],
-                },
-            )
-            return
-
-        if path == "/api/stations":
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    rows = conn.execute(
-                        """
-                        SELECT s.*,
-                               ws.temp_c, ws.weather_code, ws.kma_wf_kor, ws.pm25, ws.fetched_at
-                        FROM stations s
-                        LEFT JOIN weather_snapshots ws
-                          ON ws.id = (
-                              SELECT id FROM weather_snapshots
-                              WHERE station_id = s.id
-                              ORDER BY id DESC LIMIT 1
-                          )
-                        ORDER BY s.is_default DESC, s.id ASC
-                        """
-                    ).fetchall()
-                finally:
-                    conn.close()
-            self.send_json(
-                HTTPStatus.OK,
-                {
-                    "stations": [dict(r) for r in rows],
-                },
-            )
-            return
-
-        if path == "/api/weather":
-            try:
-                lat = float(qs.get("lat", [""])[0])
-                lon = float(qs.get("lon", [""])[0])
-            except ValueError:
-                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "lat, lon 파라미터가 필요합니다."})
-                return
-            name = (qs.get("name", [""])[0] or "").strip() or None
-            force = qs.get("force", ["0"])[0] == "1"
-            try:
-                result = get_weather_for_coords(lat, lon, name=name, force=force)
-                self.send_json(HTTPStatus.OK, result)
-            except Exception as exc:
-                self.send_json(HTTPStatus.BAD_GATEWAY, {"error": f"날씨 데이터 수집 실패: {exc}"})
-            return
-
-        if path == "/api/logs":
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    logs = conn.execute(
-                        "SELECT * FROM ingestion_logs ORDER BY id DESC LIMIT 20"
-                    ).fetchall()
-                finally:
-                    conn.close()
-            self.send_json(HTTPStatus.OK, {"logs": [dict(r) for r in logs]})
-            return
-
-        if path == "/api/search":
-            query = (qs.get("q", [""])[0] or "").strip()
-            if not query:
-                self.send_json(HTTPStatus.OK, {"results": []})
-                return
-            try:
-                url = (
-                    "https://geocoding-api.open-meteo.com/v1/search"
-                    f"?name={urllib.parse.quote(query)}&count=6&language=ko&format=json"
-                )
-                data = http_get_json(url, timeout=8)
-                self.send_json(HTTPStatus.OK, {"results": data.get("results", [])})
-            except Exception as exc:
-                self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+        api_resp = dispatch_api_get(path, qs)
+        if api_resp is not None:
+            status, payload = api_resp
+            self.send_json(status, payload)
             return
 
         # Block access to private backend files/db over static handler
-        if path.startswith("/data/") or path.endswith(".py") or path.endswith(".db"):
+        if path.startswith("/data/") or path.startswith("/api/") or path.endswith(".py") or path.endswith(".db"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
@@ -737,11 +743,8 @@ class SkyPulseHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/sync":
-            summary = sync_all_default_stations(job_type="manual_sync")
-            self.send_json(HTTPStatus.OK, summary)
-            return
-        self.send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+        status, payload = dispatch_api_post(parsed.path)
+        self.send_json(status, payload)
 
 
 def main() -> None:
