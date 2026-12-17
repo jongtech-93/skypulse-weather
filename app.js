@@ -5,6 +5,8 @@ const DEFAULT_CITIES = [
   { name: "부산", lat: 35.1796, lon: 129.0756, country: "대한민국" },
   { name: "제주", lat: 33.4996, lon: 126.5312, country: "대한민국" },
   { name: "인천", lat: 37.4563, lon: 126.7052, country: "대한민국" },
+  { name: "대구", lat: 35.8714, lon: 128.6014, country: "대한민국" },
+  { name: "대전", lat: 36.3504, lon: 127.3845, country: "대한민국" },
   { name: "도쿄", lat: 35.6762, lon: 139.6503, country: "일본" }
 ];
 
@@ -17,6 +19,11 @@ const state = {
   currentPlace: null, // { name, lat, lon, sourceLabel, accuracy }
   weatherData: null,
   airData: null,
+  officialSources: null,
+  dbMeta: null,
+  history: [],
+  logs: [],
+  backendOnline: false,
   searchTimer: null
 };
 
@@ -70,7 +77,24 @@ const el = {
   sunDot: document.getElementById("sunDot"),
   sunriseTime: document.getElementById("sunriseTime"),
   sunsetTime: document.getElementById("sunsetTime"),
-  lastUpdated: document.getElementById("lastUpdated")
+  lastUpdated: document.getElementById("lastUpdated"),
+  backendDot: document.getElementById("backendDot"),
+  backendStatusLabel: document.getElementById("backendStatusLabel"),
+  backendStats: document.getElementById("backendStats"),
+  forceRefreshBtn: document.getElementById("forceRefreshBtn"),
+  syncAllBtn: document.getElementById("syncAllBtn"),
+  snapshotMetaText: document.getElementById("snapshotMetaText"),
+  kmaStatusTag: document.getElementById("kmaStatusTag"),
+  kmaSummary: document.getElementById("kmaSummary"),
+  kmaMeta: document.getElementById("kmaMeta"),
+  metnoStatusTag: document.getElementById("metnoStatusTag"),
+  metnoSummary: document.getElementById("metnoSummary"),
+  metnoMeta: document.getElementById("metnoMeta"),
+  omStatusTag: document.getElementById("omStatusTag"),
+  omSummary: document.getElementById("omSummary"),
+  omMeta: document.getElementById("omMeta"),
+  stationHistoryList: document.getElementById("stationHistoryList"),
+  ingestionLogsList: document.getElementById("ingestionLogsList")
 };
 
 function loadFavorites() {
@@ -440,15 +464,67 @@ async function fetchWeatherBundle(lat, lon) {
   return { weatherData, airData };
 }
 
-async function loadLocationWeather(place) {
+async function fetchBackendWeather(place, force = false) {
+  const params = new URLSearchParams({
+    lat: String(place.lat),
+    lon: String(place.lon),
+    force: force ? "1" : "0"
+  });
+  if (place.name) params.set("name", place.name);
+
+  const [weatherRes, logsRes] = await Promise.all([
+    fetch(`/api/weather?${params.toString()}`),
+    fetch("/api/logs").catch(() => null)
+  ]);
+
+  if (!weatherRes.ok) {
+    throw new Error(`백엔드 응답 오류 (${weatherRes.status})`);
+  }
+  const data = await weatherRes.json();
+  let logs = [];
+  if (logsRes && logsRes.ok) {
+    const logsJson = await logsRes.json();
+    logs = logsJson.logs || [];
+  }
+  return { data, logs };
+}
+
+async function loadLocationWeather(place, force = false) {
   state.currentPlace = place;
-  setLoading(true, `${place.name}의 날씨 정보를 불러오는 중입니다...`);
+  setLoading(true, `${place.name}의 날씨 정보를 백엔드에서 불러오는 중입니다...`);
   renderQuickCities();
+
+  try {
+    const { data, logs } = await fetchBackendWeather(place, force);
+    state.backendOnline = true;
+    state.currentPlace = {
+      ...place,
+      name: data.station?.name || place.name,
+      lat: data.station?.lat ?? place.lat,
+      lon: data.station?.lon ?? place.lon
+    };
+    state.weatherData = data.weatherData;
+    state.airData = data.airData;
+    state.officialSources = data.officialSources || null;
+    state.dbMeta = data.dbMeta || null;
+    state.history = data.history || [];
+    state.logs = logs;
+    renderDashboard();
+    setLoading(false);
+    return;
+  } catch {
+    // Fallback to direct static mode when Python backend is unavailable (e.g. GitHub Pages)
+    state.backendOnline = false;
+  }
 
   try {
     const { weatherData, airData } = await fetchWeatherBundle(place.lat, place.lon);
     state.weatherData = weatherData;
     state.airData = airData;
+    state.officialSources = null;
+    state.dbMeta = null;
+    state.history = [];
+    state.logs = [];
     renderDashboard();
     setLoading(false);
   } catch (err) {
@@ -560,6 +636,153 @@ function renderDashboard() {
   // Last updated
   const updatedTime = new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
   el.lastUpdated.textContent = `마지막 업데이트: ${updatedTime}`;
+
+  // Backend & Official Sources
+  renderBackendSection();
+}
+
+function formatUtcToLocalTime(isoStr) {
+  if (!isoStr) return "--";
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return isoStr;
+  return dt.toLocaleString("ko-KR", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
+function renderBackendSection() {
+  if (!state.backendOnline) {
+    el.backendDot.className = "status-dot fallback";
+    el.backendStatusLabel.textContent = "정적 호스팅 모드 (로컬 SQLite 백엔드 미연결)";
+    el.backendStats.textContent = "로컬 실행: python server.py";
+    el.forceRefreshBtn.disabled = true;
+    el.syncAllBtn.disabled = true;
+    el.snapshotMetaText.textContent = "GitHub Pages 정적 모드 — 직접 API 조회 중";
+
+    el.kmaStatusTag.textContent = "백엔드 필요";
+    el.kmaStatusTag.className = "source-tag";
+    el.kmaSummary.textContent = "로컬 서버 연결 시 기상청 RSS 적재";
+    el.kmaMeta.textContent = "CORS 우회 및 SQLite 저장은 백엔드에서 처리";
+
+    el.metnoStatusTag.textContent = "백엔드 필요";
+    el.metnoStatusTag.className = "source-tag";
+    el.metnoSummary.textContent = "로컬 서버 연결 시 MET Norway 적재";
+    el.metnoMeta.textContent = "Locationforecast 2.0";
+
+    el.omStatusTag.textContent = "직접 연동";
+    el.omStatusTag.className = "source-tag active";
+    const curTemp = state.weatherData?.current?.temperature_2m;
+    const pm25 = state.airData?.current?.pm2_5;
+    el.omSummary.textContent = `${formatTemp(curTemp)} · PM2.5 ${pm25 != null ? Math.round(pm25) : "--"} ㎍/㎥`;
+    el.omMeta.textContent = "브라우저 직접 수신 (DB 미적재)";
+
+    el.stationHistoryList.replaceChildren();
+    const emptyH = document.createElement("li");
+    emptyH.className = "history-item";
+    emptyH.textContent = "백엔드 서버(python server.py) 연결 시 SQLite 이력이 표시됩니다.";
+    el.stationHistoryList.appendChild(emptyH);
+
+    el.ingestionLogsList.replaceChildren();
+    const emptyL = document.createElement("li");
+    emptyL.className = "history-item";
+    emptyL.textContent = "로컬 서버에서 수집 로그를 확인할 수 있습니다.";
+    el.ingestionLogsList.appendChild(emptyL);
+    return;
+  }
+
+  const meta = state.dbMeta || {};
+  const srcs = state.officialSources || {};
+
+  el.backendDot.className = "status-dot online";
+  el.backendStatusLabel.textContent = meta.cacheHit
+    ? `SQLite 백엔드 연결됨 · DB 캐시 적재본 (#${meta.snapshotId})`
+    : `SQLite 백엔드 연결됨 · 신규 수집 적재 완료 (#${meta.snapshotId})`;
+  el.backendStats.textContent = `관측소 ${meta.stationsCount ?? 0}곳 · 누적 스냅샷 ${meta.snapshotsCount ?? 0}건`;
+  el.forceRefreshBtn.disabled = false;
+  el.syncAllBtn.disabled = false;
+  el.snapshotMetaText.textContent = `스냅샷 #${meta.snapshotId} · 적재 시각 ${formatUtcToLocalTime(meta.fetchedAt)}`;
+
+  // 1. KMA Official RSS
+  const kma = srcs.kma;
+  if (kma) {
+    el.kmaStatusTag.textContent = "수집 완료";
+    el.kmaStatusTag.className = "source-tag active";
+    el.kmaSummary.textContent = `${kma.wf_kor || "--"} · ${formatTemp(kma.temp)} · 강수확률 ${kma.pop}%`;
+    el.kmaMeta.textContent = `${kma.category || "국내"} (${kma.pub_date || kma.base_time})`;
+  } else {
+    el.kmaStatusTag.textContent = "해외/미매칭";
+    el.kmaStatusTag.className = "source-tag";
+    el.kmaSummary.textContent = "해외 지역 또는 기상청 코드 범위 외";
+    el.kmaMeta.textContent = "MET Norway 및 Open-Meteo 데이터로 보완";
+  }
+
+  // 2. MET Norway
+  const met = srcs.metNorway;
+  if (met) {
+    el.metnoStatusTag.textContent = "수집 완료";
+    el.metnoStatusTag.className = "source-tag active";
+    el.metnoSummary.textContent = `${formatTemp(met.air_temperature)} · 습도 ${Math.round(met.relative_humidity ?? 0)}% · 풍속 ${met.wind_speed ?? "--"} m/s`;
+    el.metnoMeta.textContent = `심볼 ${met.symbol_code || "--"} · 기압 ${Math.round(met.air_pressure ?? 0)} hPa`;
+  } else {
+    el.metnoStatusTag.textContent = "응답 없음";
+    el.metnoStatusTag.className = "source-tag";
+    el.metnoSummary.textContent = "일시적으로 MET Norway 응답을 받지 못함";
+    el.metnoMeta.textContent = "Locationforecast 2.0";
+  }
+
+  // 3. Open-Meteo
+  const om = srcs.openMeteo;
+  if (om) {
+    el.omStatusTag.textContent = "수집 완료";
+    el.omStatusTag.className = "source-tag active";
+    el.omSummary.textContent = `${formatTemp(om.temp)} · PM2.5 ${om.pm25 != null ? Math.round(om.pm25) : "--"} ㎍/㎥`;
+    el.omMeta.textContent = `${om.timezone || "auto"} · PM10 ${om.pm10 != null ? Math.round(om.pm10) : "--"} ㎍/㎥`;
+  }
+
+  // Station SQLite History
+  el.stationHistoryList.replaceChildren();
+  if (!state.history || state.history.length === 0) {
+    const li = document.createElement("li");
+    li.className = "history-item";
+    li.textContent = "적재된 스냅샷이 없습니다.";
+    el.stationHistoryList.appendChild(li);
+  } else {
+    state.history.forEach((h) => {
+      const li = document.createElement("li");
+      li.className = "history-item";
+      const left = document.createElement("span");
+      const kmaNote = h.kmaWfKor ? ` · 기상청 ${h.kmaWfKor}` : "";
+      left.textContent = `#${h.id} ${formatTemp(h.tempC)} · 습도 ${Math.round(h.humidity ?? 0)}%${kmaNote}`;
+      const right = document.createElement("small");
+      right.textContent = formatUtcToLocalTime(h.fetchedAt);
+      li.append(left, right);
+      el.stationHistoryList.appendChild(li);
+    });
+  }
+
+  // Ingestion Logs
+  el.ingestionLogsList.replaceChildren();
+  if (!state.logs || state.logs.length === 0) {
+    const li = document.createElement("li");
+    li.className = "history-item";
+    li.textContent = "수집 로그가 없습니다.";
+    el.ingestionLogsList.appendChild(li);
+  } else {
+    state.logs.slice(0, 10).forEach((log) => {
+      const li = document.createElement("li");
+      li.className = "history-item";
+      const left = document.createElement("span");
+      left.textContent = `[${log.station_name}] ${log.message}`;
+      const right = document.createElement("small");
+      right.textContent = `${log.duration_ms}ms · ${formatUtcToLocalTime(log.created_at)}`;
+      li.append(left, right);
+      el.ingestionLogsList.appendChild(li);
+    });
+  }
 }
 
 function renderHourly(hourly, startIdx) {
@@ -817,7 +1040,9 @@ async function handleCitySearch(query) {
     return;
   }
   try {
-    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=ko&format=json`;
+    const url = state.backendOnline
+      ? `/api/search?q=${encodeURIComponent(trimmed)}`
+      : `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=ko&format=json`;
     const res = await fetch(url);
     if (!res.ok) return;
     const data = await res.json();
@@ -910,6 +1135,30 @@ function requestBrowserLocation() {
 // Event Listeners
 el.locateBtn.addEventListener("click", requestBrowserLocation);
 el.statusClose.addEventListener("click", hideStatus);
+
+el.forceRefreshBtn.addEventListener("click", () => {
+  if (!state.currentPlace || !state.backendOnline) return;
+  loadLocationWeather(state.currentPlace, true);
+});
+
+el.syncAllBtn.addEventListener("click", async () => {
+  if (!state.backendOnline) return;
+  el.syncAllBtn.disabled = true;
+  el.syncAllBtn.textContent = "수집 중...";
+  try {
+    const res = await fetch("/api/sync", { method: "POST" });
+    const summary = await res.json();
+    showStatus(`전체 관측소 적재 완료: ${summary.synced}/${summary.total}곳 (${summary.durationMs}ms)`);
+    if (state.currentPlace) {
+      await loadLocationWeather(state.currentPlace, false);
+    }
+  } catch (err) {
+    showStatus(`일괄 수집 실패: ${err.message}`);
+  } finally {
+    el.syncAllBtn.disabled = false;
+    el.syncAllBtn.textContent = "전체 적재";
+  }
+});
 
 el.unitToggle.addEventListener("click", () => {
   state.unit = state.unit === "C" ? "F" : "C";

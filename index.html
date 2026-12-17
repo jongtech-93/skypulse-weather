@@ -64,6 +64,19 @@
       </div>
     </header>
 
+    <!-- Backend Connection Bar -->
+    <div class="backend-bar" id="backendBar">
+      <div class="backend-status">
+        <span class="status-dot" id="backendDot"></span>
+        <span id="backendStatusLabel">백엔드 연결 확인 중...</span>
+      </div>
+      <div class="backend-actions">
+        <span class="backend-stats" id="backendStats">DB 적재: --건</span>
+        <button type="button" id="forceRefreshBtn" class="btn btn-chip" title="현재 위치 데이터를 공식 소스에서 다시 수집해 DB에 적재">새로 수집</button>
+        <button type="button" id="syncAllBtn" class="btn btn-chip" title="모든 기본 관측소 데이터를 일괄 수집해 DB에 적재">전체 적재</button>
+      </div>
+    </div>
+
     <!-- Location & Status Banner -->
     <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite">
       <span id="statusText"></span>
@@ -230,10 +243,58 @@
           </article>
         </section>
       </div>
+
+      <!-- Backend Official Sources & SQLite Ingestion Panel -->
+      <section class="glass-card section-card" id="backendPanel">
+        <div class="section-header">
+          <h2>오피셜 데이터 적재 현황 (키 없는 공식 API &rarr; SQLite DB)</h2>
+          <span class="section-sub" id="snapshotMetaText">백엔드 데이터 확인 중</span>
+        </div>
+
+        <div class="sources-grid" id="officialSourcesGrid">
+          <article class="source-card">
+            <div class="source-head">
+              <strong>기상청 동네예보 RSS</strong>
+              <span class="source-tag" id="kmaStatusTag">대기</span>
+            </div>
+            <p class="source-val" id="kmaSummary">--</p>
+            <small class="source-meta" id="kmaMeta">국내 관측 지점 공식 발표 데이터</small>
+          </article>
+
+          <article class="source-card">
+            <div class="source-head">
+              <strong>MET Norway (노르웨이 기상청)</strong>
+              <span class="source-tag" id="metnoStatusTag">대기</span>
+            </div>
+            <p class="source-val" id="metnoSummary">--</p>
+            <small class="source-meta" id="metnoMeta">Locationforecast 2.0 글로벌 예보</small>
+          </article>
+
+          <article class="source-card">
+            <div class="source-head">
+              <strong>Open-Meteo + CAMS 대기질</strong>
+              <span class="source-tag" id="omStatusTag">대기</span>
+            </div>
+            <p class="source-val" id="omSummary">--</p>
+            <small class="source-meta" id="omMeta">ECMWF/DWD 수치 모델 &amp; 미세먼지</small>
+          </article>
+        </div>
+
+        <div class="history-grid">
+          <div class="history-box">
+            <h3>이 지역 DB 적재 스냅샷 이력</h3>
+            <ul class="history-list" id="stationHistoryList"></ul>
+          </div>
+          <div class="history-box">
+            <h3>백엔드 수집 파이프라인 로그</h3>
+            <ul class="history-list" id="ingestionLogsList"></ul>
+          </div>
+        </div>
+      </section>
     </main>
 
     <footer class="app-footer">
-      <span>데이터 제공: Open-Meteo Weather &amp; Air Quality API · 위치 조회: HTML5 Geolocation API</span>
+      <span>데이터 적재: 기상청 공식 RSS · MET Norway · Open-Meteo (무키 공식 API) · SQLite</span>
       <span id="lastUpdated">마지막 업데이트: --</span>
     </footer>
   </div>
